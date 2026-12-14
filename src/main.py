@@ -14,7 +14,7 @@ def main() -> None:
     if days_remaining < 0:
         parser.error("The exam date cannot be in the past.")
     print(f"Days until exam: {days_remaining}")
-    print("Bayesian scheduling and calendar integration are not implemented yet.")
+    print("For the full Bayesian Study Planner, run: python -m streamlit run app.py")
 
 
 if __name__ == "__main__":
