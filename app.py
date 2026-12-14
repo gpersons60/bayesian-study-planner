@@ -1,9 +1,158 @@
 
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 
+from src.calendar_availability import find_earliest_study_slot, get_busy_intervals
+from src.calendar_integration import build_study_event, create_study_event
 from src.planner import plan_study
+
+
+def _collect_busy_intervals(calendar_ids, time_min, time_max, timezone):
+    intervals = []
+    for calendar_id in dict.fromkeys(calendar_ids):
+        intervals.extend(get_busy_intervals(calendar_id, time_min, time_max, timezone))
+    return intervals
+
+
+def _search_calendar_proposal(result, commitments_calendar, destination_calendar, timezone):
+    st.session_state.pop("calendar_proposal", None)
+    commitments_calendar = commitments_calendar.strip()
+    destination_calendar = destination_calendar.strip()
+    timezone = timezone.strip()
+    if not commitments_calendar:
+        st.error("Enter the calendar ID to check for commitments.")
+        return
+    if not destination_calendar or destination_calendar.casefold() == "primary":
+        st.error("Enter an explicit destination study calendar ID other than 'primary'.")
+        return
+
+    try:
+        local_zone = ZoneInfo(timezone)
+        now = datetime.now(local_zone)
+        exam_date = date.fromisoformat(result["exam_date"])
+        exam_start = datetime.combine(exam_date, time.min, local_zone)
+        search_end = min(now + timedelta(days=14), exam_start)
+        if search_end <= now:
+            st.info("No study time is available before the exam within the search window.")
+            return
+
+        calendar_ids = (commitments_calendar, destination_calendar)
+        busy_intervals = _collect_busy_intervals(calendar_ids, now, search_end, timezone)
+        bounded_exam_date = min(exam_date, search_end.date() + timedelta(days=1))
+        slot = find_earliest_study_slot(
+            busy_intervals,
+            result["duration_hours"],
+            bounded_exam_date,
+            timezone,
+            now,
+        )
+        if slot is None or slot[0] < now or slot[1] > search_end:
+            st.info("No available study time was found in the next 14 days before the exam.")
+            return
+
+        event = build_study_event(result["recommended_action"], slot[0], timezone)
+        st.session_state["calendar_proposal"] = {
+            "slot": slot,
+            "event": event,
+            "created": False,
+            "commitments_calendar": commitments_calendar,
+            "destination_calendar": destination_calendar,
+            "timezone": timezone,
+            "search_end": search_end,
+        }
+    except Exception as error:
+        st.error(f"Could not check Calendar availability: {error}")
+
+
+def _confirm_calendar_proposal(proposal, commitments_calendar, destination_calendar, timezone):
+    commitments_calendar = commitments_calendar.strip()
+    destination_calendar = destination_calendar.strip()
+    timezone = timezone.strip()
+    if (
+        commitments_calendar != proposal["commitments_calendar"]
+        or destination_calendar != proposal["destination_calendar"]
+        or timezone != proposal["timezone"]
+    ):
+        st.session_state.pop("calendar_proposal", None)
+        st.warning("Calendar settings changed. Find available study time again before creating the event.")
+        return
+    if not destination_calendar or destination_calendar.casefold() == "primary":
+        st.session_state.pop("calendar_proposal", None)
+        st.error("An explicit non-primary destination study calendar ID is required.")
+        return
+
+    try:
+        local_zone = ZoneInfo(timezone)
+        now = datetime.now(local_zone)
+        start, end = proposal["slot"]
+        if start <= now or end > proposal["search_end"]:
+            st.session_state.pop("calendar_proposal", None)
+            st.warning("That proposed time has passed or is outside the search window. Find a new time.")
+            return
+
+        check_min = start - timedelta(minutes=15)
+        check_max = end + timedelta(minutes=15)
+        busy_intervals = _collect_busy_intervals(
+            (commitments_calendar, destination_calendar), check_min, check_max, timezone
+        )
+        if any(
+            start < busy_end + timedelta(minutes=15)
+            and end > busy_start - timedelta(minutes=15)
+            for busy_start, busy_end in busy_intervals
+        ):
+            st.session_state.pop("calendar_proposal", None)
+            st.warning("That time is no longer available. Find available study time again.")
+            return
+
+        create_study_event(proposal["event"], destination_calendar)
+        proposal["created"] = True
+        st.session_state["calendar_proposal"] = proposal
+        st.success("Study event created in the selected destination calendar.")
+    except Exception as error:
+        st.error(f"Could not recheck availability or create the Calendar event: {error}")
+
+
+def _render_calendar_scheduler(result):
+    st.subheader("Schedule your study session")
+    if result["recommended_action"] == "rest" or result["duration_hours"] == 0:
+        st.info("Rest is recommended; no study session is required.")
+        return
+
+    commitments_calendar = st.text_input(
+        "Calendar to check for commitments", "primary", key="commitments_calendar_id"
+    )
+    destination_calendar = st.text_input(
+        "Destination study calendar ID",
+        placeholder="Enter a non-primary Calendar ID",
+        key="destination_calendar_id",
+    )
+    timezone = st.text_input(
+        "Local timezone", "America/Vancouver", key="calendar_timezone"
+    )
+    if st.button("Find available study time", key="find_available_time"):
+        _search_calendar_proposal(
+            result, commitments_calendar, destination_calendar, timezone
+        )
+
+    proposal = st.session_state.get("calendar_proposal")
+    if not proposal:
+        return
+    start, end = proposal["slot"]
+    st.markdown(
+        f"**Available locally:** {start.strftime('%A, %B %d, %Y %I:%M %p %Z')} "
+        f"to {end.strftime('%A, %B %d, %Y %I:%M %p %Z')} "
+        f"({proposal['timezone']})"
+    )
+    st.caption("Calendar event preview")
+    st.json(proposal["event"])
+    if proposal["created"]:
+        st.success("This study event has already been created.")
+    elif st.button("Create study event", key="create_calendar_event"):
+        _confirm_calendar_proposal(
+            proposal, commitments_calendar, destination_calendar, timezone
+        )
 
 
 st.set_page_config(page_title="Bayesian Study Planner", page_icon="📚", layout="wide")
@@ -47,6 +196,19 @@ st.markdown(
     [data-testid="stAlert"]:has([data-testid="stAlertContentSuccess"]) p {
         color: #ffffff !important;
     }
+    [data-testid="stButton"] button {
+    background-color: #174b3a !important;
+    color: #ffffff !important;
+    border-color: #174b3a !important;
+}
+
+[data-testid="stButton"] button p {
+    color: #ffffff !important;
+}
+
+[data-testid="stButton"] button:hover {
+    background-color: #21634a !important;
+}
     @media (max-width: 720px) {
         [data-testid="stHorizontalBlock"] { flex-wrap: wrap; }
         [data-testid="stHorizontalBlock"] > [data-testid="column"] {
@@ -100,6 +262,7 @@ with st.form("study_plan_form"):
     submitted = st.form_submit_button("Get my study recommendation", type="primary", key="submit_plan")
 
 if submitted:
+    st.session_state.pop("calendar_proposal", None)
     try:
         st.session_state["latest_plan"] = plan_study(
             course_name, topics, difficulties, masteries, stress_level, exam_date
@@ -184,6 +347,8 @@ if result:
             color="#547b9a",
             width="stretch",
         )
+
+    _render_calendar_scheduler(result)
 else:
     st.info("Submit your study information to see a personalised recommendation.")
 
